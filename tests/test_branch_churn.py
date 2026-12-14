@@ -1,8 +1,8 @@
 """R1 — branch_churn per merged PR (plan #9).
 
 `branch_churn = 1 - net_added/gross_added`: gross_added sums the "added" numstat column
-over every non-merge commit between the merge's two parents (`M^1..M^2`), net_added sums
-it over the single `M^1..M^2` diff. A PR with fixup commits (added, then rewritten) should
+over every non-merge commit between the merge's two parents (`M^1..M^2`), net_added counts
+the lines of the merge-base diff `M^1...M^2` that blame attributes to those commits. A PR with fixup commits (added, then rewritten) should
 show more gross churn than net — critique that reshaped code before it ever reached main.
 """
 
@@ -228,3 +228,72 @@ def test_hand_resolved_midway_merge_lines_count_in_neither(
     assert result.gross_added == 7
     assert result.net_added == 6
     assert result.value == 0.1429
+
+
+def test_lines_changed_and_later_restored_are_not_net_added(
+    synthetic_repo: SyntheticRepo,
+) -> None:
+    """A rewrite that the branch reverts is gross growth only: the merge-base diff does not
+    list the restored lines, although blame attributes them to the reverting commit."""
+    repo = synthetic_repo
+    repo.commit_file("shared.py", _text(_SHARED), "initial: shared.py on main")
+    repo.branch("feature")
+    changed = [f"{line}-changed" for line in _SHARED[:10]] + _SHARED[10:]
+    repo.commit_file("shared.py", _text(changed), "c1: change 10 lines")
+    repo.commit_file("shared.py", _text([*_SHARED, "new"]), "c2: restore them, add 1 line")
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #5 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 21
+    assert result.net_added == 1
+    assert result.value == 0.9524
+
+
+def test_submodule_pointer_changes_are_ignored(synthetic_repo: SyntheticRepo) -> None:
+    """A gitlink has no lines to blame."""
+    repo = synthetic_repo
+    repo.commit_file("README.md", "base\n", "initial commit on main")
+    repo.branch("feature")
+    for digit in "12":
+        subprocess.run(
+            ["git", "-C", str(repo.path), "update-index", "--add", "--cacheinfo",
+             f"160000,{digit * 40},vendor/sub"],
+            check=True,
+        )
+        # Not `repo.commit`, whose `git add -A` would drop the never-checked-out gitlink.
+        subprocess.run(
+            ["git", "-C", str(repo.path), "-c", "user.name=t", "-c", "user.email=t@t",
+             "commit", "-q", "-m", f"point submodule at {digit}"],
+            check=True,
+        )
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #6 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 0
+    assert result.net_added == 0
+    assert result.value is None
+
+
+def test_non_utf8_content_is_counted(synthetic_repo: SyntheticRepo) -> None:
+    repo = synthetic_repo
+    repo.commit_file("README.md", "base\n", "initial commit on main")
+    repo.branch("feature")
+    (repo.path / "latin1.txt").write_bytes(b"Gr\xfc\xdfe\nx\x0cy\n")
+    repo.commit("add a latin-1 file")
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #7 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 2
+    assert result.net_added == 2

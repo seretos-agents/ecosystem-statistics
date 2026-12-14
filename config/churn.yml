@@ -1,12 +1,14 @@
 # Tuning for the two churn metrics (see plan #9 and ecosystem_statistics.churn).
 #
-# rework_window_days: the backward-looking window N used by main_rework — a removed line
-# on main is "young" (counts as rework) only if it landed within the last N days.
+# rework_window_days: the backward-looking window N used by main_rework, ending on day D.
+# Removals and additions on main are both summed over these N days; a removed line is
+# "young" (counts as rework) only if it was at most N days old when it was removed.
 rework_window_days: 21
 
 # exclude_paths: fnmatch patterns (matched against the POSIX-style repo-relative path AND
 # the basename) skipped in both branch_churn and main_rework numstat/diff sums. Lockfiles
-# churn heavily from routine dependency bumps, not from human rework.
+# churn heavily from routine dependency bumps, not from human rework. Generated Unity
+# materials and `.meta` files are written by the editor, not by hand.
 exclude_paths:
   - "package-lock.json"
   - "yarn.lock"
@@ -14,6 +16,8 @@ exclude_paths:
   - "poetry.lock"
   - "uv.lock"
   - "*.lock"
+  - "*/Generated/*.mat"
+  - "*.meta"
 
 # exclude_commits: SHAs (or unique prefixes of at least 7 hex chars) to drop from
 # main_rework entirely -- e.g. a rebase/conflict-resolution commit that isn't real rework.

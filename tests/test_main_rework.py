@@ -1,8 +1,9 @@
 """R2 — main_rework young-line window boundary (plan #9).
 
 For UTC day D, `main_rework = young_removed / added_to_main` over the backward-looking
-window `W(D) = (end(D) - N days, end(D)]`. A line removed on day D is "young" only if the
-commit that introduced it (found by following blame through renames) falls inside W(D).
+window `W(D) = (end(D) - N days, end(D)]`, both sums taken over all of W(D). A removed line
+is "young" only if it was at most N days old when removed (its introducing commit found by
+following blame through renames).
 This test pins a line's origin exactly 10 days before its removal, so N=21 must count it
 as young and N=7 must not — the boundary the plan's window arithmetic exists to get right.
 """
@@ -241,3 +242,22 @@ def test_rework_spread_over_window_counts_fully_in_day(synthetic_repo: Synthetic
     assert result.young_removed == 8
     assert result.added_to_main == 20
     assert result.value == 0.4
+
+
+def test_non_utf8_removed_lines_are_counted(synthetic_repo: SyntheticRepo) -> None:
+    repo = synthetic_repo
+    day0 = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    day10 = datetime(2024, 1, 11, 12, 0, 0, tzinfo=timezone.utc)
+    for content, message, when in (
+        (b"Gr\xfc\xdfe\nbleibt\n", "add a latin-1 file", day0),
+        (b"bleibt\n", "remove the latin-1 line", day10),
+    ):
+        (repo.path / "latin1.txt").write_bytes(content)
+        repo.commit(message, when=when)
+
+    from ecosystem_statistics.churn import main_rework
+
+    result = main_rework(repo.path, date(2024, 1, 11), window_days=21)
+
+    assert result.young_removed == 1
+    assert result.added_to_main == 2

@@ -61,7 +61,15 @@ the worktree and branch and dispatches the work package. It is never done by han
   classify machine vs. human by author or by the `#ai-generated` prefix, both are present on human
   replies too. Classify by comment heading / HTML-comment block instead.
 - **PRs merge as real two-parent merge commits**, not squashes. Feature-branch churn (critic/review
-  rework) is computed via `git diff <merge>^1 <merge>^2` vs. the sum of each branch commit's own
-  diff — the gap between "net lines added" and "gross lines added" is the churn signal.
+  rework) is `1 - net_added/gross_added`:
+  - `gross_added`: added lines summed over each commit of `git rev-list --no-merges <merge>^1..<merge>^2`.
+  - `net_added`: added lines of `git diff <merge>^1...<merge>^2` (three dots: against the merge
+    base, never against current main).
+  - `net_added` counts only lines `git blame` attributes to the `gross_added` commits (per file, at
+    most as many as the diff adds), so it cannot exceed `gross_added`. Lines hand-written in a merge
+    commit on the branch are therefore in neither number.
+- **Main rework for day D** sums both numerator and denominator over the `rework_window_days` days
+  ending on D: lines removed from main that were at most that old when removed, divided by lines
+  added to main.
 - **AI attribution:** the project-issues MCP automatically prefixes every comment and PR body with
   `#ai-generated`. Never type that prefix yourself.
