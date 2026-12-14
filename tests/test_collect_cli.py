@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from conftest import SyntheticRepo, read_tree
+from conftest import SyntheticRepo, make_spread_rework_history, read_tree
 
 
 def _write_config(config_dir: Path, clone_url: str) -> None:
@@ -272,3 +272,48 @@ def test_pr_list_request_carries_real_default_branch(
     ) == 0
 
     assert seen_bases == ["trunk"]
+
+
+def test_rework_day_value_independent_of_collect_window(
+    tmp_path: Path, synthetic_repo: SyntheticRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#41: day D's file is the same whether D is collected alone or inside a longer
+    window, and a re-run is byte-identical."""
+    make_spread_rework_history(synthetic_repo)
+
+    workdir = tmp_path / "workspace"
+    _write_config(workdir / "config", synthetic_repo.clone_url())
+    monkeypatch.chdir(workdir)
+
+    from ecosystem_statistics.__main__ import main
+    import ecosystem_statistics.github as github
+
+    monkeypatch.setattr(github, "make_client", _no_prs_client)
+
+    def collect(since: str, until: str, out: Path) -> None:
+        argv = [
+            "collect",
+            "--since", since,
+            "--until", until,
+            "--out", str(out),
+            "--cache-dir", str(workdir / "cache"),
+        ]
+        assert main(argv) == 0
+
+    out_a = workdir / "out_a"
+    out_b = workdir / "out_b"
+    collect("2024-01-06", "2024-01-06", out_a)
+    collect("2024-01-01", "2024-01-10", out_b)
+
+    alone = (out_a / "daily" / "2024-01-06.json").read_bytes()
+    assert json.loads(alone)["totals"]["main_rework"] == {
+        "young_removed": 8,
+        "added_to_main": 20,
+        "window_days": 21,
+        "value": 0.4,
+    }
+    assert (out_b / "daily" / "2024-01-06.json").read_bytes() == alone
+
+    snapshot_a = read_tree(out_a)
+    collect("2024-01-06", "2024-01-06", out_a)
+    assert read_tree(out_a) == snapshot_a
