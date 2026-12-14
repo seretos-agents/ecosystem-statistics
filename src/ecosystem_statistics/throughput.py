@@ -35,7 +35,10 @@ pipeline/manual split need it):
     `pipeline` when a Released comment posted at or before `closed_at` names the ticket in
     its `Package:` line and that line's package id ticket had a `ci-green` at or before
     `closed_at`. Everything read is at or before the close, so a later comment cannot
-    change an already written day. Approximations: "closed by the epic's PR" is read as
+    change an already written day. Known exception: if a Released comment names the ticket
+    only after its own ticket had already closed, on a day before the named ticket was
+    created, `collect`'s epic lookup does not fetch it, so the result depends on `--since`.
+    Approximations: "closed by the epic's PR" is read as
     "closed `completed` at or after the package id ticket's ci-green", because `merged_prs`
     covers only the window; a `bundle #N` member inherits from #N the same way. An own
     ci-green posted after the close still depends on `--until`, and `_PACKAGE_RE` (the
