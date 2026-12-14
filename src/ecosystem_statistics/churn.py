@@ -5,7 +5,7 @@ commit-by-commit line growth (`gross_added`, over `rev-list --no-merges M^1..M^2
 survive to the merged result (`net_added`): `1 - net_added/gross_added`. High values mean
 critique/fixups rewrote code before it ever reached main. `net_added` is the lines added by
 `git diff M^1...M^2` (against the merge base, so main moving on doesn't matter) that
-`git blame` attributes to those same commits, file by file.
+`git blame` attributes to those same commits, line by line.
 
 `main_rework(repo, day, window_days)` -- for a UTC day D and its backward window `W(D)`
 (the `window_days` days ending on D): of the lines removed from main anywhere in `W(D)`,
@@ -151,27 +151,33 @@ def branch_churn(
             gross_added += entry.added
             counted.add((commit, entry.new_path))
 
+    merge_base_range = f"{first_parent}...{second_parent}"  # three dots: against the merge base
     raw_net = gitrepo.run_bytes(
-        repo_path,
-        "diff",
-        "--numstat",
-        "-z",
-        *_DIFF_FLAGS,
-        f"{first_parent}...{second_parent}",  # three dots: against the merge base
+        repo_path, "diff", "--numstat", "-z", *_DIFF_FLAGS, merge_base_range
+    )
+    added_ranges = _added_ranges(
+        gitrepo.run_bytes(
+            repo_path,
+            "diff",
+            "-U0",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            *_DIFF_FLAGS,
+            merge_base_range,
+        ).decode("utf-8", errors="replace")  # file content need not be UTF-8
     )
     net_added = 0
     for entry in _counted_entries(_parse_numstat_z(raw_net), exclude_paths):
         if not entry.added:
             continue
-        # Of the lines in this file at M^2, those the branch's own commits wrote -- a
-        # subset of what gross_added counted, so net can never exceed gross.
-        own = sum(
-            (sha, filename) in counted
-            for sha, _, filename in _blame_origins(repo_path, second_parent, entry.new_path)
-        )
-        # `own` also holds lines the branch changed and later restored; the merge-base
-        # diff does not list those as added.
-        net_added += min(entry.added, own)
+        # A line counts if the merge-base diff adds it AND one of the branch's own commits
+        # wrote it -- a subset of what gross_added counted, so net can never exceed gross.
+        # `origins[i]` is line i + 1 of the file at M^2.
+        origins = _blame_origins(repo_path, second_parent, entry.new_path)
+        for start, end in added_ranges.get(entry.new_path, ()):
+            net_added += sum(
+                (sha, filename) in counted for sha, _, filename in origins[start - 1 : end]
+            )
 
     value = None if gross_added == 0 else _round4(1 - net_added / gross_added)
     return BranchChurnResult(gross_added=gross_added, net_added=net_added, value=value)
@@ -190,13 +196,13 @@ class MainReworkResult:
     value: float | None
 
 
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _OLD_PATH_RE = re.compile(r"^--- (?:a/(?P<path>.*?)\t?|/dev/null)$")
 _BLAME_HEADER_RE = re.compile(r"^([0-9a-f]{40}) \d+ \d+")
 
 
 def _window_bounds(day: date, window_days: int) -> tuple[datetime, datetime]:
-    """W(D) = (end(D) - window_days, end(D)], where end(D) is midnight UTC starting the
+    """W(D) = [end(D) - window_days, end(D)), where end(D) is midnight UTC starting the
     day after D."""
     end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
     start = end - timedelta(days=window_days)
@@ -205,7 +211,30 @@ def _window_bounds(day: date, window_days: int) -> tuple[datetime, datetime]:
 
 def _in_window(ts: datetime, bounds: tuple[datetime, datetime]) -> bool:
     start, end = bounds
-    return start < ts <= end
+    return start <= ts < end
+
+
+def _added_ranges(diff_text: str) -> dict[str, list[tuple[int, int]]]:
+    """new_path -> (first_line, last_line) 1-based inclusive ranges of lines a `-U0` diff
+    added on the new side. `+++` counts as a path only in a file block's header: inside a
+    hunk it is an added line that starts with "++"."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    new_path = ""
+    in_header = False
+    # Split on "\n" only: file content may hold other line-break characters.
+    for line in diff_text.split("\n"):
+        if line.startswith("diff --git "):
+            in_header = True
+        elif in_header and line.startswith("+++ "):
+            # git appends a tab to paths containing spaces
+            new_path = _unquote_path(line[4:].rstrip("\t")).removeprefix("b/")
+        elif match := _HUNK_RE.match(line):
+            in_header = False
+            start = int(match.group(3))
+            length = int(match.group(4)) if match.group(4) is not None else 1
+            if length:  # 0: pure deletion hunk
+                ranges.setdefault(new_path, []).append((start, start + length - 1))
+    return ranges
 
 
 def _sha_excluded(sha: str, exclude_commits: Sequence[str]) -> bool:

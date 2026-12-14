@@ -1,7 +1,7 @@
 """R2 — main_rework young-line window boundary (plan #9).
 
 For UTC day D, `main_rework = young_removed / added_to_main` over the backward-looking
-window `W(D) = (end(D) - N days, end(D)]`, both sums taken over all of W(D). A removed line
+window `W(D) = [end(D) - N days, end(D))`, both sums taken over all of W(D). A removed line
 is "young" only if it was at most N days old when removed (its introducing commit found by
 following blame through renames).
 This test pins a line's origin exactly 10 days before its removal, so N=21 must count it
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
-from conftest import SyntheticRepo, make_spread_rework_history
+from conftest import SyntheticRepo, make_spread_rework_history, numbered_lines
 
 
 def test_ten_day_old_line_young_at_21_not_7(synthetic_repo: SyntheticRepo) -> None:
@@ -242,6 +242,29 @@ def test_rework_spread_over_window_counts_fully_in_day(synthetic_repo: Synthetic
     assert result.young_removed == 8
     assert result.added_to_main == 20
     assert result.value == 0.4
+
+
+def test_commit_at_midnight_utc_belongs_to_the_day_it_starts(
+    synthetic_repo: SyntheticRepo,
+) -> None:
+    repo = synthetic_repo
+    day0 = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    midnight = datetime(2024, 1, 12, 0, 0, 0, tzinfo=timezone.utc)
+    repo.commit_file("main.py", numbered_lines("line", 10), "add 10 lines", when=day0)
+    repo.write("main.py", numbered_lines("line", 9))
+    repo.write("other.py", numbered_lines("other", 3))
+    repo.commit("remove 1, add 3 at 00:00:00", when=midnight)
+
+    from ecosystem_statistics.churn import main_rework
+
+    day_before = main_rework(repo.path, date(2024, 1, 11), window_days=21)
+    assert (day_before.young_removed, day_before.added_to_main) == (0, 10)
+
+    day_of = main_rework(repo.path, date(2024, 1, 12), window_days=21)
+    assert (day_of.young_removed, day_of.added_to_main) == (1, 13)
+
+    # Lower bound: the window's first instant belongs to the window.
+    assert main_rework(repo.path, date(2024, 1, 12), window_days=1).added_to_main == 3
 
 
 def test_non_utf8_removed_lines_are_counted(synthetic_repo: SyntheticRepo) -> None:

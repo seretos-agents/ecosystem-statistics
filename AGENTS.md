@@ -65,9 +65,9 @@ the worktree and branch and dispatches the work package. It is never done by han
   - `gross_added`: added lines summed over each commit of `git rev-list --no-merges <merge>^1..<merge>^2`.
   - `net_added`: added lines of `git diff <merge>^1...<merge>^2` (three dots: against the merge
     base, never against current main).
-  - `net_added` counts only lines `git blame` attributes to the `gross_added` commits (per file, at
-    most as many as the diff adds), so it cannot exceed `gross_added`. Lines hand-written in a merge
-    commit on the branch are therefore in neither number.
+  - `net_added` counts only those added lines that `git blame` also attributes to the
+    `gross_added` commits, so it cannot exceed `gross_added`. Lines hand-written in a merge commit on
+    the branch are therefore in neither number.
 - **Main rework for day D** sums both numerator and denominator over the `rework_window_days` days
   ending on D: lines removed from main that were at most that old when removed, divided by lines
   added to main.

@@ -253,6 +253,59 @@ def test_lines_changed_and_later_restored_are_not_net_added(
     assert result.value == 0.9524
 
 
+def test_restored_lines_do_not_stand_in_for_hand_written_merge_lines(
+    synthetic_repo: SyntheticRepo,
+) -> None:
+    """The merge-base diff adds only the two lines hand-written in the midway merge, which
+    count in neither number; the restored lines blame to the branch but are not added."""
+    repo = synthetic_repo
+    repo.commit_file("shared.py", _text(_SHARED), "initial: shared.py on main")
+    repo.branch("feature")
+    changed = [f"{line}-changed" for line in _SHARED[:10]] + _SHARED[10:]
+    repo.commit_file("shared.py", _text(changed), "c1: change 10 lines")
+    repo.commit_file("shared.py", _text(_SHARED), "c2: restore them")
+    repo.checkout("main")
+    repo.commit_file("OTHER.md", "main moves on\n", "main moves on")
+    repo.checkout("feature")
+    subprocess.run(
+        ["git", "-C", str(repo.path), "merge", "-q", "--no-ff", "--no-commit", "main"],
+        check=True,
+        capture_output=True,
+    )
+    repo.write("shared.py", _text([*_SHARED, "extra by hand 1", "extra by hand 2"]))
+    repo.commit("merge main into feature (two lines written by hand)")
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #8 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 20
+    assert result.net_added == 0
+    assert result.value == 1.0
+
+
+def test_added_lines_resembling_diff_headers_are_counted(
+    synthetic_repo: SyntheticRepo,
+) -> None:
+    """An added line starting with "++ " renders as "+++ ..." in a diff; it is content,
+    not a file header."""
+    repo = synthetic_repo
+    repo.commit_file("README.md", "base\n", "initial commit on main")
+    repo.branch("feature")
+    repo.commit_file("my notes.txt", "++ b/other\n@@ -1 +1 @@\nlast\n", "c1: add 3 lines")
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #9 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 3
+    assert result.net_added == 3
+
+
 def test_submodule_pointer_changes_are_ignored(synthetic_repo: SyntheticRepo) -> None:
     """A gitlink has no lines to blame."""
     repo = synthetic_repo
