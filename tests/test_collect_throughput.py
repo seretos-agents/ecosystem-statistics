@@ -181,6 +181,7 @@ def _make_client_factory(
     merge_sha: str | None,
     issues_meta: list[dict] = _ISSUES_META,
     comments: dict[int, list[tuple[str, str]]] = _COMMENTS_BY_NUMBER,
+    comment_requests: list[int] | None = None,
 ):
     """`merge_sha=None` mocks a repo without any merged PR (`/pulls` returns `[]`)."""
 
@@ -192,6 +193,8 @@ def _make_client_factory(
                 return httpx.Response(200, json=issues_meta)
             if "/issues/" in path and path.endswith("/comments"):
                 number = int(path.rsplit("/issues/", 1)[1].split("/", 1)[0])
+                if comment_requests is not None:
+                    comment_requests.append(number)
                 body = [
                     {"created_at": created_at, "body": comment_body}
                     for created_at, comment_body in comments[number]
@@ -226,12 +229,15 @@ def _run_collect(
     merge_sha: str | None, *, since: str, until: str,
     issues_meta: list[dict] = _ISSUES_META,
     comments: dict[int, list[tuple[str, str]]] = _COMMENTS_BY_NUMBER,
+    comment_requests: list[int] | None = None,
 ) -> int:
     from ecosystem_statistics.__main__ import main
     import ecosystem_statistics.github as github
 
     monkeypatch.setattr(
-        github, "make_client", _make_client_factory(merge_sha, issues_meta, comments)
+        github,
+        "make_client",
+        _make_client_factory(merge_sha, issues_meta, comments, comment_requests),
     )
     monkeypatch.chdir(workdir)
 
@@ -368,6 +374,7 @@ def _collect_epics(
     since: date,
     until: date,
     run: str = "run",
+    comment_requests: list[int] | None = None,
 ) -> Path:
     """Run the real `collect` CLI against a one-commit repo without merged PRs and
     return the `--out` dir. `run` keeps the out/cache dirs of two runs apart."""
@@ -381,7 +388,7 @@ def _collect_epics(
     assert _run_collect(
         monkeypatch, workdir, out_dir, workdir / f"cache-{run}", None,
         since=since.isoformat(), until=until.isoformat(),
-        issues_meta=issues_meta, comments=comments,
+        issues_meta=issues_meta, comments=comments, comment_requests=comment_requests,
     ) == 0
     return out_dir
 
@@ -537,6 +544,19 @@ _WINDOW_CASES = {
         ((E1, E1), (E1, E2)),
         _closed(completed=1, pipeline=0, manual=1),
     ),
+    # (d) the Released comment naming the child is posted only after the child closed.
+    "released-after-child-close": (
+        [_issue(10, None), _issue(11, _ts(E1, 10, 0))],
+        {
+            10: [
+                (_ts(E1, 9, 0), adev_event_block("ci-green", pr="30")),
+                (_ts(E2, 8, 0), _released(_EPIC_10_RELEASED)),
+            ],
+            11: [],
+        },
+        ((E1, E1), (E1, E2)),
+        _closed(completed=1, pipeline=0, manual=1),
+    ),
 }
 
 
@@ -560,3 +580,40 @@ def test_epic_inheritance_is_window_stable(
     day_file = Path("daily") / f"{E1.isoformat()}.json"
     assert (out_dirs[0] / day_file).read_bytes() == (out_dirs[1] / day_file).read_bytes()
     _assert_closed(out_dirs[0], E1, expected)
+
+
+# #20 closed long before the window; #21 (created E0) closed before the child too, but
+# inside the lookup range. #11 closes on E1.
+_LOOKUP_ISSUES = [
+    _issue(20, "2026-12-02T10:00:00Z"),
+    _issue(21, _ts(E0, 9, 0)),
+    _issue(11, _ts(E1, 10, 0), created_at=_ts(E0, 6, 0)),
+]
+
+
+@pytest.mark.parametrize(
+    ("child_comments", "expected_requests"),
+    [
+        # The child has its own ci-green: nothing to look up.
+        ([(_ts(E1, 9, 0), adev_event_block("ci-green", pr="30"))], [11]),
+        # A manual close: only tickets closed since the child was created are fetched.
+        ([], [11, 21]),
+    ],
+    ids=["no-uninherited-close", "uninherited-close"],
+)
+def test_earlier_closed_tickets_are_fetched_only_for_an_uninherited_close(
+    child_comments: list[tuple[str, str]],
+    expected_requests: list[int],
+    tmp_path: Path,
+    synthetic_repo: SyntheticRepo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[int] = []
+
+    _collect_epics(
+        monkeypatch, tmp_path, synthetic_repo, _LOOKUP_ISSUES,
+        {20: [], 21: [], 11: child_comments},
+        since=E1, until=E1, comment_requests=requests,
+    )
+
+    assert sorted(requests) == expected_requests

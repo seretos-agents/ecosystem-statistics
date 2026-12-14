@@ -131,6 +131,32 @@ def _merge_regression_chains(blocks: list[dict]) -> dict:
     }
 
 
+def _history_for(
+    repo_cfg: config.RepoConfig,
+    meta: github.IssueMeta,
+    *,
+    until: date,
+    client,
+) -> escalations.IssueHistory:
+    """One issue's history: its comments up to the end of `until`, plus its listing
+    metadata."""
+    raw_comments = github.list_issue_comments(client, repo_cfg.owner, repo_cfg.name, meta.number)
+    comments = tuple(
+        (comment_created_at, body)
+        for comment_created_at, body in raw_comments
+        if _parse_day(comment_created_at) <= until
+    )
+    return escalations.IssueHistory(
+        number=meta.number,
+        closed_at=meta.closed_at,
+        comments=comments,
+        labels=meta.labels,
+        created_at=meta.created_at,
+        state_reason=meta.state_reason,
+        title=meta.title,
+    )
+
+
 def _fetch_histories(
     repo_cfg: config.RepoConfig,
     *,
@@ -163,25 +189,7 @@ def _fetch_histories(
             continue
         if meta.closed_at is not None and _parse_day(meta.closed_at) < since:
             continue
-        raw_comments = github.list_issue_comments(
-            client, repo_cfg.owner, repo_cfg.name, meta.number
-        )
-        comments = tuple(
-            (comment_created_at, body)
-            for comment_created_at, body in raw_comments
-            if _parse_day(comment_created_at) <= until
-        )
-        histories.append(
-            escalations.IssueHistory(
-                number=meta.number,
-                closed_at=meta.closed_at,
-                comments=comments,
-                labels=meta.labels,
-                created_at=meta.created_at,
-                state_reason=meta.state_reason,
-                title=meta.title,
-            )
-        )
+        histories.append(_history_for(repo_cfg, meta, until=until, client=client))
 
     return histories
 
@@ -201,13 +209,14 @@ def _fetch_clarification_histories(
     count the package as released without asking.
 
     Fetches comments only for the specific tickets `clarification.
-    referenced_package_members` finds named as a package member by a Released
+    package_links` finds named as a package member by a Released
     comment already present in `base_histories`, and not themselves present -- not
     every historical closed issue in the repo -- so the other four metrics'
     `_fetch_histories` call, and its performance characteristics, are untouched, and
     the common case (no such gap) makes no extra request at all."""
     present = {issue.number for issue in base_histories}
-    missing = clarification.referenced_package_members(base_histories) - present
+    links = clarification.package_links(base_histories)
+    missing = {member for member, _package_id, _at in links} - present
     if not missing:
         return base_histories
 
@@ -221,26 +230,40 @@ def _fetch_clarification_histories(
         meta = issues_meta_by_number.get(number)
         if meta is None:
             continue
-        raw_comments = github.list_issue_comments(
-            client, repo_cfg.owner, repo_cfg.name, meta.number
-        )
-        comments = tuple(
-            (comment_created_at, body)
-            for comment_created_at, body in raw_comments
-            if _parse_day(comment_created_at) <= until
-        )
-        extra.append(
-            escalations.IssueHistory(
-                number=meta.number,
-                closed_at=meta.closed_at,
-                comments=comments,
-                labels=meta.labels,
-                created_at=meta.created_at,
-                state_reason=meta.state_reason,
-                title=meta.title,
-            )
-        )
+        extra.append(_history_for(repo_cfg, meta, until=until, client=client))
     return list(base_histories) + extra
+
+
+def _fetch_epic_lookup(
+    repo_cfg: config.RepoConfig,
+    *,
+    days: list[date],
+    client,
+    base_histories: list[escalations.IssueHistory],
+) -> list[escalations.IssueHistory]:
+    """Tickets closed before `--since` that may let an in-window close inherit a ci-green
+    (#42): an epic's Released comment can sit on the epic only, and `_fetch_histories`
+    never fetches an epic that closed before the window.
+
+    Only when some in-window `completed` close is neither pipeline on its own nor by
+    inheritance from `base_histories` -- otherwise no request at all. An epic naming a
+    child in its Released comment closes after that child was created, so the lookup
+    covers the tickets closed from the earliest such creation day up to `--since`. The
+    result is for lookup only; `throughput.daily_samples` never counts these tickets."""
+    pending = throughput.uninherited_closes(base_histories, days)
+    if not pending:
+        return []
+
+    since, until = days[0], days[-1]
+    earliest = min(_parse_day(issue.created_at) for issue in pending)
+    present = {issue.number for issue in base_histories}
+    return [
+        _history_for(repo_cfg, meta, until=until, client=client)
+        for meta in github.list_issues(client, repo_cfg.owner, repo_cfg.name)
+        if meta.number not in present
+        and meta.closed_at is not None
+        and earliest <= _parse_day(meta.closed_at) < since
+    ]
 
 
 def _collect_repo(
@@ -271,7 +294,12 @@ def _collect_repo(
     escalations_by_day = escalations.daily_breakdown(histories, days)
     rounds_by_day = rounds.daily_samples(histories, days)
     regression_chains_by_day = regression_chains.daily_breakdown(histories, days, full_name)
-    throughput_by_day = throughput.daily_samples(histories, days, merged_prs_by_number)
+    epic_lookup = _fetch_epic_lookup(
+        repo_cfg, days=days, client=client, base_histories=histories
+    )
+    throughput_by_day = throughput.daily_samples(
+        histories, days, merged_prs_by_number, package_histories=epic_lookup
+    )
     clarification_histories = _fetch_clarification_histories(
         repo_cfg, days=days, client=client, base_histories=histories
     )
