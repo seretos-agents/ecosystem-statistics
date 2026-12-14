@@ -313,3 +313,31 @@ def read_tree(root: Path) -> dict[str, bytes]:
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
+
+
+def numbered_lines(prefix: str, count: int) -> str:
+    """`count` distinct newline-terminated lines `<prefix>0` .. `<prefix><count-1>`."""
+    return "".join(f"{prefix}{i}\n" for i in range(count))
+
+
+def make_spread_rework_history(repo: SyntheticRepo) -> None:
+    """Shared history for #41's R3/R4: rework spread over several days of W(2024-01-06)
+    at N=21 (window opens 2023-12-17). Every removal is a pure deletion from a file's
+    end. Young removals inside W(D): 2 (12-20) + 2 (01-03, a.py) + 3 (01-05) + 1 (01-06)
+    = 8. The `old.py` line removed on 01-03 is 33 days old and the 01-07 removal is after
+    D. Lines added inside W(D): a.py's 20."""
+
+    def commit(when: tuple[int, int, int], files: dict[str, int]) -> None:
+        for name, count in files.items():
+            repo.write(name, numbered_lines(f"{name}-", count))
+        stamp = datetime(*when, 12, 0, 0, tzinfo=timezone.utc)
+        repo.commit(f"{stamp:%Y-%m-%d}: {files}", when=stamp)
+
+    commit((2023, 12, 1), {"old.py": 10})
+    commit((2023, 12, 15), {"pre.py": 5})
+    commit((2023, 12, 20), {"pre.py": 3})
+    commit((2024, 1, 1), {"a.py": 20})
+    commit((2024, 1, 3), {"a.py": 18, "old.py": 9})
+    commit((2024, 1, 5), {"a.py": 15})
+    commit((2024, 1, 6), {"a.py": 14})
+    commit((2024, 1, 7), {"a.py": 13})

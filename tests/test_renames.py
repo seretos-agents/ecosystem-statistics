@@ -146,3 +146,34 @@ def test_rename_into_excluded_path_is_excluded(synthetic_repo: SyntheticRepo) ->
     assert result.gross_added == 16
     assert result.net_added == 12
     assert result.value == 0.25
+
+
+def test_rename_drift_below_threshold_not_negative(synthetic_repo: SyntheticRepo) -> None:
+    """Each commit on its own stays above the 50% rename threshold, but tip vs base is
+    only 40% similar (#41): the whole renamed file must not count as added."""
+    repo = synthetic_repo
+    lines = [f"line-{i:03}-original" for i in range(100)]
+
+    def text() -> str:
+        return "".join(f"{line}\n" for line in lines)
+
+    repo.commit_file("f.py", text(), "add f.py on main")
+    repo.branch("feature")
+
+    repo.mv("f.py", "g.py")
+    lines[0:30] = [f"line-{i:03}-editedAA" for i in range(30)]
+    repo.write("g.py", text())
+    repo.commit("rename f.py to g.py and edit 30 lines")
+    lines[30:60] = [f"line-{i:03}-editedBB" for i in range(30, 60)]
+    repo.commit_file("g.py", text(), "edit 30 other lines")
+
+    repo.checkout("main")
+    merge_sha = repo.merge("feature", "Merge pull request #1 from feature")
+
+    from ecosystem_statistics.churn import branch_churn
+
+    result = branch_churn(repo.path, merge_sha)
+
+    assert result.gross_added == 60
+    assert result.net_added == 60
+    assert result.value == 0.0

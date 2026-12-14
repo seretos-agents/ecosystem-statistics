@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
-from conftest import SyntheticRepo
+from conftest import SyntheticRepo, make_spread_rework_history
 
 
 def test_ten_day_old_line_young_at_21_not_7(synthetic_repo: SyntheticRepo) -> None:
@@ -226,3 +226,18 @@ def test_has_commits_flips_once_origin_gains_a_commit(tmp_path) -> None:
     origin.commit_file("a.py", "a\n", "init", when=when)
     gitrepo.fetch_all(clone)
     assert gitrepo.has_commits(clone) is True
+
+
+def test_rework_spread_over_window_counts_fully_in_day(synthetic_repo: SyntheticRepo) -> None:
+    """#41: numerator and denominator cover the same window W(D), so young removals from
+    every day of W(D) count in D's value -- not only those made on D itself."""
+    repo = synthetic_repo
+    make_spread_rework_history(repo)
+
+    from ecosystem_statistics.churn import main_rework
+
+    result = main_rework(repo.path, date(2024, 1, 6), window_days=21)
+
+    assert result.young_removed == 8
+    assert result.added_to_main == 20
+    assert result.value == 0.4
