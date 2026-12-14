@@ -26,9 +26,23 @@ pipeline/manual split need it):
   - *Closed:* `closed_at` on day D, bucketed by `state_reason` into
     `completed`/`not_planned`/`other` (`other` also catches `None`). Independent of that,
     **every** close is `pipeline` if the ticket ever had a `ci-green` event anywhere in its
-    history (before or after `closed_at`, up to `--until`), and `manual` otherwise -- the
-    ticket's "closed without ever having had a ci-green" definition sets no restriction on
-    the close reason, so `pipeline + manual` always equals all closes.
+    history (before or after `closed_at`, up to `--until`) or inherits one (below), and
+    `manual` otherwise. `manual` means "closed outside the pipeline": no own ci-green and
+    no inheritance. An own ci-green sets no restriction on the close reason, and
+    `pipeline + manual` always equals all closes.
+  - *Inheritance (#42):* epic children are closed by the epic's PR without a ci-green of
+    their own. A `completed` close (never `not_planned`, `duplicate` or no reason) is
+    `pipeline` when a Released comment posted at or before `closed_at` names the ticket in
+    its `Package:` line and that line's package id ticket had a `ci-green` at or before
+    `closed_at`. Everything read is at or before the close, so a later comment cannot
+    change an already written day. Known exception: if a Released comment names the ticket
+    only after its own ticket had already closed, on a day before the named ticket was
+    created, `collect`'s epic lookup does not fetch it, so the result depends on `--since`.
+    Approximations: "closed by the epic's PR" is read as
+    "closed `completed` at or after the package id ticket's ci-green", because `merged_prs`
+    covers only the window; a `bundle #N` member inherits from #N the same way. An own
+    ci-green posted after the close still depends on `--until`, and `_PACKAGE_RE` (the
+    `packages` counts) does not match the `(children ...)` form.
   - *`merged_prs`:* the count of `merged_prs` entries (`{pr_number: merged_at}`, built by
     `collect._collect_repo`) whose `merged_at` falls on D.
   - *Cycle times:* each of the five `STAGES` is "the first `<start>` to the first `<end>`
@@ -59,6 +73,7 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
+from .clarification import package_links
 from .escalations import IssueHistory, extract_blocks
 
 STAGES = (
@@ -101,6 +116,50 @@ def _first_at_or_after(times: list[datetime], cutoff: datetime) -> datetime | No
     return None
 
 
+def _ci_green_times(issue: IssueHistory) -> list[datetime]:
+    return [
+        _dt(created_at)
+        for created_at, body in issue.comments
+        for block in extract_blocks(body)
+        if block.get("kind") == "adev" and block.get("event") == "ci-green"
+    ]
+
+
+def _inherits(
+    issue: IssueHistory,
+    links: set[tuple[int, int, str]],
+    ci_green_times: dict[int, list[datetime]],
+) -> bool:
+    """Whether this close counts as `pipeline` through its package id ticket's ci-green
+    (module docstring, *Inheritance*)."""
+    if issue.state_reason != "completed" or issue.closed_at is None:
+        return False
+    closed_time = _dt(issue.closed_at)
+    return any(
+        member == issue.number
+        and _dt(linked_at) <= closed_time
+        and any(t <= closed_time for t in ci_green_times.get(package_id, ()))
+        for member, package_id, linked_at in links
+    )
+
+
+def uninherited_closes(issues: list[IssueHistory], days: list[date]) -> list[IssueHistory]:
+    """The `completed` closes on one of `days` that are `manual` as far as `issues` can
+    tell -- the ones for which `collect` has to look for an earlier-closed epic."""
+    days_set = set(days)
+    links = package_links(issues)
+    ci_green_times = {issue.number: _ci_green_times(issue) for issue in issues}
+    return [
+        issue
+        for issue in issues
+        if issue.state_reason == "completed"
+        and issue.closed_at is not None
+        and _dt(issue.closed_at).date() in days_set
+        and not ci_green_times[issue.number]
+        and not _inherits(issue, links, ci_green_times)
+    ]
+
+
 @dataclass(frozen=True)
 class DayThroughput:
     """One repo's raw throughput counts and cycle-time samples for one UTC day --
@@ -134,11 +193,15 @@ def daily_samples(
     issues: list[IssueHistory],
     days: list[date],
     merged_prs: dict[int, datetime],
+    package_histories: list[IssueHistory] | None = None,
 ) -> dict[date, DayThroughput]:
     """Per UTC day D in `days`: raw event/close/package/bump counts and raw per-stage
     cycle-time samples (seconds), built from each ticket's full comment history (not
     truncated to `days` -- a ticket created or released before `days[0]` can still
-    contribute a sample whose *end* event lands inside the window)."""
+    contribute a sample whose *end* event lands inside the window).
+
+    `package_histories` are only looked up for inheritance (their `Package:` links and
+    ci-greens); they are never counted in any field."""
     days_set = set(days)
     events_by_day = {d: {"released": 0, "started": 0, "ci_green": 0} for d in days}
     merged_by_day = {d: 0 for d in days}
@@ -157,6 +220,10 @@ def daily_samples(
         if day in days_set:
             merged_by_day[day] += 1
 
+    lookup = [*issues, *(package_histories or [])]
+    links = package_links(lookup)
+    ci_green_times = {issue.number: _ci_green_times(issue) for issue in lookup}
+
     for issue in issues:
         comments = sorted(issue.comments, key=lambda c: c[0])
         is_bump = _is_bump(issue.title)
@@ -170,7 +237,6 @@ def daily_samples(
         started_times: list[datetime] = []
         pr_opened_times: list[datetime] = []
         ci_green_events: list[tuple[datetime, str]] = []
-        ever_ci_green = False
 
         for created_at, body in comments:
             comment_time = _dt(created_at)
@@ -196,7 +262,6 @@ def daily_samples(
                 elif event == "pr-opened":
                     pr_opened_times.append(comment_time)
                 elif event == "ci-green":
-                    ever_ci_green = True
                     ci_green_events.append((comment_time, block.get("pr", "")))
                     if comment_day in days_set:
                         events_by_day[comment_day]["ci_green"] += 1
@@ -212,7 +277,7 @@ def daily_samples(
                     reason_bucket["not_planned"] += 1
                 else:
                     reason_bucket["other"] += 1
-                if ever_ci_green:
+                if ci_green_events or _inherits(issue, links, ci_green_times):
                     reason_bucket["pipeline"] += 1
                 else:
                     reason_bucket["manual"] += 1

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
+import pytest
 from conftest import adev_event_block, escaped, fenced
 
 import ecosystem_statistics.throughput as throughput
@@ -297,3 +298,119 @@ def test_summarize_pools_samples_across_days_for_median() -> None:
 
     assert result["stages"]["created_to_released"]["n"] == 3
     assert result["stages"]["created_to_released"]["median"] == 3.0
+
+
+# ---------------------------------------------------------------------------
+# #42: a `completed` close inherits the ci-green of the package id ticket named by a
+# Released `Package:` line.
+# ---------------------------------------------------------------------------
+
+
+def _package_ticket(number: int, *comments: tuple[str, str]) -> IssueHistory:
+    return IssueHistory(
+        number=number, created_at=_ts(D1, 0, 0), closed_at=None, comments=comments
+    )
+
+
+def _child(
+    *comments: tuple[str, str], state_reason: str | None = "completed"
+) -> IssueHistory:
+    return IssueHistory(
+        number=11,
+        created_at=_ts(D1, 0, 0),
+        closed_at=_ts(D, 10, 0),
+        state_reason=state_reason,
+        comments=comments,
+    )
+
+
+def _green(hour: int, minute: int = 0) -> tuple[str, str]:
+    return (_ts(D, hour, minute), adev_event_block("ci-green"))
+
+
+def _link(hour: int, package_line: str, minute: int = 0) -> tuple[str, str]:
+    return (_ts(D, hour, minute), _released(package_line))
+
+
+_EPIC = "epic #10 (children #11) — collision"
+
+
+def _closed_counts(issues: list[IssueHistory], **kwargs) -> tuple[int, int]:
+    closed = throughput.daily_samples(issues, [D], {}, **kwargs)[D].closed
+    return closed["pipeline"], closed["manual"]
+
+
+def test_child_inherits_through_its_own_released_comment() -> None:
+    child = _child(_link(8, "epic #10 — collision"))
+
+    assert _closed_counts([child, _package_ticket(10, _green(9))]) == (1, 0)
+
+
+def test_bundle_member_inherits() -> None:
+    package = _package_ticket(5, _link(8, "bundle #5 — collision"), _green(9))
+    child = _child(_link(8, "bundle #5 — collision"))
+
+    assert _closed_counts([child, package]) == (1, 0)
+
+
+def test_link_and_ci_green_at_the_moment_of_the_close_still_inherit() -> None:
+    package = _package_ticket(10, _link(10, _EPIC), _green(10))
+
+    assert _closed_counts([_child(), package]) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("link", "green"),
+    [(_link(10, _EPIC, minute=1), _green(9)), (_link(8, _EPIC), _green(10, 1))],
+    ids=["released-after-close", "ci-green-after-close"],
+)
+def test_nothing_after_the_close_is_inherited(
+    link: tuple[str, str], green: tuple[str, str]
+) -> None:
+    assert _closed_counts([_child(), _package_ticket(10, link, green)]) == (0, 1)
+
+
+@pytest.mark.parametrize("state_reason", ["not_planned", "duplicate", None])
+def test_only_completed_closes_inherit(state_reason: str | None) -> None:
+    package = _package_ticket(10, _link(8, _EPIC), _green(9))
+
+    assert _closed_counts([_child(state_reason=state_reason), package]) == (0, 1)
+
+
+def test_package_histories_are_looked_up_but_never_counted() -> None:
+    epic = IssueHistory(
+        number=10,
+        title="chore(deps): epic",
+        created_at=_ts(D, 0, 0),
+        closed_at=_ts(D, 11, 0),
+        state_reason="completed",
+        comments=(_link(8, _EPIC), _green(9)),
+    )
+
+    with_lookup = throughput.daily_samples([_child()], [D], {}, package_histories=[epic])[D]
+    without = throughput.daily_samples([_child()], [D], {})[D]
+
+    assert with_lookup.closed == {
+        "completed": 1, "not_planned": 0, "other": 0, "pipeline": 1, "manual": 0,
+    }
+    assert with_lookup.events == without.events
+    assert with_lookup.packages == ()
+    assert with_lookup.dependency_bumps == without.dependency_bumps
+    assert with_lookup.samples == without.samples
+
+
+def test_uninherited_closes_lists_only_in_window_manual_completed_closes() -> None:
+    package = _package_ticket(10, _link(8, _EPIC), _green(9))
+    manual = IssueHistory(
+        number=12, closed_at=_ts(D, 10, 0), state_reason="completed", comments=()
+    )
+    outside = IssueHistory(
+        number=13, closed_at=_ts(D1, 10, 0), state_reason="completed", comments=()
+    )
+    dropped = IssueHistory(
+        number=14, closed_at=_ts(D, 10, 0), state_reason="not_planned", comments=()
+    )
+
+    result = throughput.uninherited_closes([package, _child(), manual, outside, dropped], [D])
+
+    assert [issue.number for issue in result] == [12]

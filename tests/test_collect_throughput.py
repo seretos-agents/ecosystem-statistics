@@ -177,21 +177,32 @@ def _build_repo_with_merged_pr(origin: SyntheticRepo) -> str:
     return merge_sha
 
 
-def _make_client_factory(merge_sha: str):
+def _make_client_factory(
+    merge_sha: str | None,
+    issues_meta: list[dict] = _ISSUES_META,
+    comments: dict[int, list[tuple[str, str]]] = _COMMENTS_BY_NUMBER,
+    comment_requests: list[int] | None = None,
+):
+    """`merge_sha=None` mocks a repo without any merged PR (`/pulls` returns `[]`)."""
+
     def make_client(token: str | None = None) -> httpx.Client:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
             if path.endswith("/issues"):
                 assert request.url.params.get("state") == "all"
-                return httpx.Response(200, json=_ISSUES_META)
+                return httpx.Response(200, json=issues_meta)
             if "/issues/" in path and path.endswith("/comments"):
                 number = int(path.rsplit("/issues/", 1)[1].split("/", 1)[0])
+                if comment_requests is not None:
+                    comment_requests.append(number)
                 body = [
                     {"created_at": created_at, "body": comment_body}
-                    for created_at, comment_body in _COMMENTS_BY_NUMBER[number]
+                    for created_at, comment_body in comments[number]
                 ]
                 return httpx.Response(200, json=body)
             assert "/pulls" in path
+            if merge_sha is None:
+                return httpx.Response(200, json=[])
             return httpx.Response(
                 200,
                 json=[
@@ -215,12 +226,19 @@ def _read_day(out_dir: Path, day: date) -> dict:
 
 def _run_collect(
     monkeypatch: pytest.MonkeyPatch, workdir: Path, out_dir: Path, cache_dir: Path,
-    merge_sha: str, *, since: str, until: str,
+    merge_sha: str | None, *, since: str, until: str,
+    issues_meta: list[dict] = _ISSUES_META,
+    comments: dict[int, list[tuple[str, str]]] = _COMMENTS_BY_NUMBER,
+    comment_requests: list[int] | None = None,
 ) -> int:
     from ecosystem_statistics.__main__ import main
     import ecosystem_statistics.github as github
 
-    monkeypatch.setattr(github, "make_client", _make_client_factory(merge_sha))
+    monkeypatch.setattr(
+        github,
+        "make_client",
+        _make_client_factory(merge_sha, issues_meta, comments, comment_requests),
+    )
     monkeypatch.chdir(workdir)
 
     return main(
@@ -318,3 +336,284 @@ def test_throughput_block_in_daily_json(
     for name, content in tree1.items():
         assert isinstance(content, bytes)
         assert content == tree2[name]
+
+
+# ---------------------------------------------------------------------------
+# #42: epic children are closed by the epic's PR and have no ci-green of their own. A
+# `completed` close inherits the pipeline classification from the package id ticket named
+# by the gatekeeper's Released `Package:` line.
+# ---------------------------------------------------------------------------
+
+E0 = date(2026, 12, 9)
+E1 = date(2026, 12, 10)
+E2 = date(2026, 12, 11)
+
+
+def _issue(
+    number: int,
+    closed_at: str | None,
+    state_reason: str | None = "completed",
+    created_at: str = "2026-12-01T00:00:00Z",
+) -> dict:
+    return {
+        "number": number,
+        "created_at": created_at,
+        "closed_at": closed_at,
+        "state_reason": None if closed_at is None else state_reason,
+        "title": f"Ticket {number}",
+    }
+
+
+def _collect_epics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    origin: SyntheticRepo,
+    issues_meta: list[dict],
+    comments: dict[int, list[tuple[str, str]]],
+    *,
+    since: date,
+    until: date,
+    run: str = "run",
+    comment_requests: list[int] | None = None,
+) -> Path:
+    """Run the real `collect` CLI against a one-commit repo without merged PRs and
+    return the `--out` dir. `run` keeps the out/cache dirs of two runs apart."""
+    workdir = tmp_path / "workspace"
+    if not workdir.exists():
+        origin.commit_file(
+            "a.py", "a\n", "init", when=datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        )
+        _write_config(workdir / "config", origin.clone_url())
+    out_dir = workdir / f"out-{run}"
+    assert _run_collect(
+        monkeypatch, workdir, out_dir, workdir / f"cache-{run}", None,
+        since=since.isoformat(), until=until.isoformat(),
+        issues_meta=issues_meta, comments=comments, comment_requests=comment_requests,
+    ) == 0
+    return out_dir
+
+
+def _assert_closed(out_dir: Path, day: date, expected: dict) -> None:
+    payload = _read_day(out_dir, day)
+    assert payload["totals"]["throughput"]["closed"] == expected
+    assert payload["per_repo"]["acme/demo"]["throughput"]["closed"] == expected
+
+
+def _closed(completed: int, pipeline: int, manual: int, not_planned: int = 0) -> dict:
+    return {
+        "completed": completed,
+        "not_planned": not_planned,
+        "other": 0,
+        "pipeline": pipeline,
+        "manual": manual,
+    }
+
+
+def test_space_server_epic_children_count_as_pipeline(
+    tmp_path: Path, synthetic_repo: SyntheticRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """space-server 2026-12-12: the Released comment and the ci-green sit on epic #440
+    only; its three children close `completed` without any event."""
+    day = date(2026, 12, 12)
+    issues = [
+        _issue(440, f"{day.isoformat()}T22:47:45Z"),
+        _issue(435, f"{day.isoformat()}T22:47:43Z"),
+        _issue(437, f"{day.isoformat()}T22:47:43Z"),
+        _issue(438, f"{day.isoformat()}T22:47:43Z"),
+    ]
+    comments = {
+        440: [
+            (_ts(day, 20, 0), _released("epic #440 (children #435, #437, #438) — collision")),
+            (f"{day.isoformat()}T22:47:28Z", adev_event_block("ci-green", pr="446")),
+        ],
+        435: [],
+        437: [],
+        438: [],
+    }
+
+    out_dir = _collect_epics(
+        monkeypatch, tmp_path, synthetic_repo, issues, comments, since=day, until=day
+    )
+
+    _assert_closed(out_dir, day, _closed(completed=4, pipeline=4, manual=0))
+
+
+def test_space_client_two_epics_five_children_count_as_pipeline(
+    tmp_path: Path, synthetic_repo: SyntheticRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """space-client 2026-12-10: two still-open epics, each released and ci-green before
+    its children close -- only the five children are closes on that day."""
+    children = (980, 981, 982, 983, 984)
+    issues = [_issue(988, None), _issue(989, None)]
+    issues += [_issue(number, _ts(E1, 15, 0)) for number in children]
+    comments: dict[int, list[tuple[str, str]]] = {number: [] for number in children}
+    comments[988] = [
+        (_ts(E1, 8, 0), _released("epic #988 (children #980, #981, #982) — collision")),
+        (_ts(E1, 14, 0), adev_event_block("ci-green", pr="990")),
+    ]
+    comments[989] = [
+        (_ts(E1, 8, 0), _released("epic #989 (children #983, #984) — collision")),
+        (_ts(E1, 14, 30), adev_event_block("ci-green", pr="991")),
+    ]
+
+    out_dir = _collect_epics(
+        monkeypatch, tmp_path, synthetic_repo, issues, comments, since=E1, until=E1
+    )
+
+    _assert_closed(out_dir, E1, _closed(completed=5, pipeline=5, manual=0))
+
+
+def test_inheritance_needs_epic_ci_green_and_completed_close(
+    tmp_path: Path, synthetic_repo: SyntheticRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Epic #10 has a ci-green: child #11 inherits, child #12 closed `not_planned` does
+    not. #13 is linked to nothing. Child #21 belongs to epic #20, which never had a
+    ci-green. So pipeline = #10, #11 and manual = #12, #13, #21."""
+    issues = [
+        _issue(10, _ts(E1, 12, 0)),
+        _issue(11, _ts(E1, 11, 0)),
+        _issue(12, _ts(E1, 11, 0), state_reason="not_planned"),
+        _issue(13, _ts(E1, 11, 0)),
+        _issue(20, None),
+        _issue(21, _ts(E1, 11, 0)),
+    ]
+    comments = {
+        10: [
+            (_ts(E1, 8, 0), _released("epic #10 (children #11, #12) — collision")),
+            (_ts(E1, 10, 0), adev_event_block("ci-green", pr="30")),
+        ],
+        11: [],
+        12: [],
+        13: [],
+        20: [(_ts(E1, 8, 0), _released("epic #20 (children #21) — collision"))],
+        21: [],
+    }
+
+    out_dir = _collect_epics(
+        monkeypatch, tmp_path, synthetic_repo, issues, comments, since=E1, until=E1
+    )
+
+    _assert_closed(out_dir, E1, _closed(completed=4, not_planned=1, pipeline=2, manual=3))
+
+
+_EPIC_10_RELEASED = "epic #10 (children #11) — collision"
+
+# Each case: epic #10 and its child #11, the two (since, until) runs that both cover the
+# day the child closes (E1), and the expected `closed` block of that day.
+_WINDOW_CASES = {
+    # (a) released and ci-green on E1 before the child closes; the epic closes on E2.
+    "later-until": (
+        [_issue(10, _ts(E2, 10, 0)), _issue(11, _ts(E1, 10, 0))],
+        {
+            10: [
+                (_ts(E1, 8, 0), _released(_EPIC_10_RELEASED)),
+                (_ts(E1, 9, 0), adev_event_block("ci-green", pr="30")),
+            ],
+            11: [],
+        },
+        ((E1, E1), (E1, E2)),
+        _closed(completed=1, pipeline=1, manual=0),
+    ),
+    # (b) the epic closed before --since, and the comment naming the child is on it only.
+    "epic-closed-before-since": (
+        [
+            _issue(10, _ts(E0, 9, 0)),
+            _issue(11, _ts(E1, 10, 0), created_at=_ts(E0, 6, 0)),
+        ],
+        {
+            10: [
+                (_ts(E0, 7, 0), _released(_EPIC_10_RELEASED)),
+                (_ts(E0, 8, 0), adev_event_block("ci-green", pr="30")),
+            ],
+            11: [],
+        },
+        ((E1, E1), (E0, E1)),
+        _closed(completed=1, pipeline=1, manual=0),
+    ),
+    # (c) the epic's ci-green arrives only after the child closed: the written day must
+    # not be rewritten by a longer window.
+    "ci-green-after-child-close": (
+        [_issue(10, None), _issue(11, _ts(E1, 10, 0))],
+        {
+            10: [
+                (_ts(E1, 8, 0), _released(_EPIC_10_RELEASED)),
+                (_ts(E2, 8, 0), adev_event_block("ci-green", pr="30")),
+            ],
+            11: [],
+        },
+        ((E1, E1), (E1, E2)),
+        _closed(completed=1, pipeline=0, manual=1),
+    ),
+    # (d) the Released comment naming the child is posted only after the child closed.
+    "released-after-child-close": (
+        [_issue(10, None), _issue(11, _ts(E1, 10, 0))],
+        {
+            10: [
+                (_ts(E1, 9, 0), adev_event_block("ci-green", pr="30")),
+                (_ts(E2, 8, 0), _released(_EPIC_10_RELEASED)),
+            ],
+            11: [],
+        },
+        ((E1, E1), (E1, E2)),
+        _closed(completed=1, pipeline=0, manual=1),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_WINDOW_CASES))
+def test_epic_inheritance_is_window_stable(
+    case: str,
+    tmp_path: Path,
+    synthetic_repo: SyntheticRepo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issues, comments, windows, expected = _WINDOW_CASES[case]
+
+    out_dirs = [
+        _collect_epics(
+            monkeypatch, tmp_path, synthetic_repo, issues, comments,
+            since=since, until=until, run=str(index),
+        )
+        for index, (since, until) in enumerate(windows)
+    ]
+
+    day_file = Path("daily") / f"{E1.isoformat()}.json"
+    assert (out_dirs[0] / day_file).read_bytes() == (out_dirs[1] / day_file).read_bytes()
+    _assert_closed(out_dirs[0], E1, expected)
+
+
+# #20 closed long before the window; #21 (created E0) closed before the child too, but
+# inside the lookup range. #11 closes on E1.
+_LOOKUP_ISSUES = [
+    _issue(20, "2026-12-02T10:00:00Z"),
+    _issue(21, _ts(E0, 9, 0)),
+    _issue(11, _ts(E1, 10, 0), created_at=_ts(E0, 6, 0)),
+]
+
+
+@pytest.mark.parametrize(
+    ("child_comments", "expected_requests"),
+    [
+        # The child has its own ci-green: nothing to look up.
+        ([(_ts(E1, 9, 0), adev_event_block("ci-green", pr="30"))], [11]),
+        # A manual close: only tickets closed since the child was created are fetched.
+        ([], [11, 21]),
+    ],
+    ids=["no-uninherited-close", "uninherited-close"],
+)
+def test_earlier_closed_tickets_are_fetched_only_for_an_uninherited_close(
+    child_comments: list[tuple[str, str]],
+    expected_requests: list[int],
+    tmp_path: Path,
+    synthetic_repo: SyntheticRepo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[int] = []
+
+    _collect_epics(
+        monkeypatch, tmp_path, synthetic_repo, _LOOKUP_ISSUES,
+        {20: [], 21: [], 11: child_comments},
+        since=E1, until=E1, comment_requests=requests,
+    )
+
+    assert sorted(requests) == expected_requests
